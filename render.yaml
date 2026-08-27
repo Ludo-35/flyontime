@@ -10,8 +10,7 @@ services:
   - type: web
     name: flyontime-api
     runtime: docker
-    dockerfilePath: ./api/Dockerfile.api
-    dockerContext: ./api
+    dockerfilePath: ./Dockerfile.api
     plan: free
     envVars:
       - key: AWS_ACCESS_KEY_ID
@@ -26,8 +25,7 @@ services:
   - type: web
     name: flyontime-dashboard
     runtime: docker
-    dockerfilePath: ./dashboard/Dockerfile.dashboard
-    dockerContext: ./dashboard
+    dockerfilePath: ./Dockerfile.dashboard
     plan: free
     envVars:
       - key: FLYONTIME_API_URL
@@ -42,8 +40,7 @@ services:
   - type: cron
     name: flyontime-refresh-cache
     runtime: docker
-    dockerfilePath: ./api/Dockerfile.api
-    dockerContext: ./api
+    dockerfilePath: ./Dockerfile.api
     dockerCommand: python refresh_cache.py
     schedule: "0 4 * * *"  # tous les jours à 4h UTC
     envVars:

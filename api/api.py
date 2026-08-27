@@ -11,23 +11,18 @@ Documentation interactive : /docs (Swagger UI) ou /redoc.
 from datetime import datetime
 from typing import Optional
 
-import boto3
 import mlflow.pyfunc
 import pandas as pd
+from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from engine import save_prediction_log, fetch_recent_logs
 from feature_engineering import build_features_for_single_flight, load_reference_tables, COVERED_AIRPORTS
+from refresh_cache import refresh as refresh_cache
 
 MODEL_PATH = "model"
 CACHE_DIR = "cache"
-S3_BUCKET = "testludo35"
-S3_CACHE_PREFIX = "cache"
-CACHE_FILES = [
-    "airline_table.parquet", "destination_freq.parquet", "airport_stats.parquet",
-    "traffic_climo.parquet", "weather_climo.parquet", "meta.json",
-]
 
 app = FastAPI(
     title="FlyOnTime API",
@@ -35,40 +30,45 @@ app = FastAPI(
         "Prédit, en minutes, le retard d'un vol commercial au départ ou à "
         "l'arrivée d'un des 5 plus grands aéroports français, jusqu'à 72h "
         "à l'avance. Le modèle (XGBoost) et les agrégats d'historique sont "
-        "chargés une fois au démarrage et rafraîchis quotidiennement "
-        "(voir refresh_cache.py) — aucune requête externe au moment de la "
-        "prédiction."
+        "chargés une fois au démarrage ; le cache d'agrégats est ensuite "
+        "rafraîchi automatiquement une fois par jour par une tâche planifiée "
+        "intégrée à l'API (voir refresh_cache.py)."
     ),
     version="1.0.0",
     contact={"name": "FlyOnTime — projet de fin de formation"},
 )
 
 _state = {"model": None, "ref": None}
+_scheduler = BackgroundScheduler()
 
 
-def sync_cache_from_s3():
-    """Retélécharge le cache le plus récent depuis S3 (déposé par le Cron Job
-    refresh_cache.py, qui tourne dans un conteneur séparé sur Render). En cas
-    d'échec (pas de creds, bucket down, etc.), on garde silencieusement la
-    version du cache embarquée dans l'image Docker au build — l'API reste
-    utilisable, juste avec un cache potentiellement plus ancien."""
-    import os
-    os.makedirs(CACHE_DIR, exist_ok=True)
+def _scheduled_refresh():
+    """Appelée une fois par jour par le scheduler. Ne bloque jamais l'API :
+    en cas d'échec (S3 indisponible, etc.), on garde le cache précédent."""
     try:
-        s3 = boto3.client("s3")
-        for fname in CACHE_FILES:
-            s3.download_file(S3_BUCKET, f"{S3_CACHE_PREFIX}/{fname}", f"{CACHE_DIR}/{fname}")
-        print("[startup] Cache synchronisé depuis S3")
+        new_ref = refresh_cache(push_to_s3=False)
+        _state["ref"] = new_ref
+        print(f"[scheduler] Cache rafraîchi automatiquement ({new_ref['refreshed_at']})")
     except Exception as e:
-        print(f"[warn] Sync S3 du cache échouée, utilisation du cache embarqué : {e}")
+        print(f"[warn] Rafraîchissement planifié échoué, cache précédent conservé : {e}")
 
 
 @app.on_event("startup")
 def load_resources():
-    sync_cache_from_s3()
     _state["model"] = mlflow.pyfunc.load_model(MODEL_PATH)
     _state["ref"] = load_reference_tables(CACHE_DIR)
     print(f"[startup] Modèle et cache chargés (cache du {_state['ref']['refreshed_at']})")
+
+    # Rafraîchissement quotidien intégré — remplace le Cron Job séparé
+    # utilisé sur Render ; ici l'API et le job tournent dans le même
+    # conteneur (Hugging Face Spaces n'a pas de Cron Job natif).
+    _scheduler.add_job(_scheduled_refresh, "interval", hours=24, id="daily_cache_refresh")
+    _scheduler.start()
+
+
+@app.on_event("shutdown")
+def stop_scheduler():
+    _scheduler.shutdown(wait=False)
 
 
 class PredictionRequest(BaseModel):
